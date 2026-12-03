@@ -48,28 +48,36 @@ static struct ephmfs_inode_info *EMFS_INODE(struct inode *inode)
  * guess doesn't have to).
  * Returns non-zero if the memory was not successfully zeroed.
  */
-static inline u64 ephmfs_clear_page(void *addr, u64 size)
+static inline int ephmfs_clear_page(void *addr, u64 size)
 {
 	/*
 	 * Since we are clearing ephemeral memory that can be revoked at any
 	 * time, we can't just use memset. Instead, we use rep stosb, and
 	 * add that instruction to the exception table, so if an MCE occurs,
-	 * we will recover, and size will be non-zero.
+	 * we will recover, and the revoked variable will never be cleared.
+	 * We also need to add the instruction after rep stosb to the exception
+	 * table due to a quirk with QEMU. If the page becomes revoked for only
+	 * the last store, QEMU will issue the MMIO write, then consider the
+	 * instruction finished before checking if the write succeeded. This
+	 * makes it appear like the following instruction triggered the MCE.
 	 * See https://gcc.gnu.org/onlinedocs/gcc/Machine-Constraints.html for
 	 * information on the ASM constraints.
 	 * High level: "c" is register C, "D" is the di register, and "a" is
 	 * register A.
 	 */
+	int revoked = 1;
 	asm volatile(
 		"1: rep stosb\n"
-		"2:\n"
-		_ASM_EXTABLE_TYPE(1b, 2b, EX_TYPE_DEFAULT_MCE_SAFE)
-		: "+c" (size), "+D" (addr)
+		"2: xor %[revoked], %[revoked]\n"
+		"3:\n"
+		_ASM_EXTABLE_TYPE(1b, 3b, EX_TYPE_DEFAULT_MCE_SAFE)
+		_ASM_EXTABLE_TYPE(2b, 3b, EX_TYPE_DEFAULT_MCE_SAFE)
+		: [revoked] "+r" (revoked), "+c" (size), "+D" (addr)
 		: "a" (0)
 		: "memory"
 	);
 
-	return size;
+	return revoked;
 }
 
 /*
