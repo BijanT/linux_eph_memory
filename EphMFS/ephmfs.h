@@ -28,6 +28,7 @@ struct ephmfs_dev_info {
 	bool removed; /* Whether the device is scheduled for removal */
 	/* Whether the DAX holder has been released. Protected by lock. */
 	bool holder_released;
+	u64 nr_files; /* Number of files using this device. Protected by lock */
 	struct list_head free_list;
 	struct list_head active_list;
 	u64 num_pages;
@@ -72,6 +73,12 @@ struct ephmfs_sb_info {
 	struct workqueue_struct *wq;
 };
 
+struct ephmfs_inode_dev {
+	struct ephmfs_dev_info *dev_info;
+	u64 num_pages;
+	struct list_head node;
+};
+
 struct ephmfs_inode_info {
 	atomic_t alloc_count;
 	/* Assume that only one task can map the same EphMFS file */
@@ -83,6 +90,8 @@ struct ephmfs_inode_info {
 	 * the risks of using ephemeral memory before they can use it.
 	 */
 	unsigned int attempt_count;
+	/* The devices this file has allocated from */
+	struct list_head dev_list;
 	spinlock_t lock;
 	struct inode *inode;
 	struct maple_tree mt;

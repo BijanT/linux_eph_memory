@@ -306,13 +306,15 @@ out:
 	return ret;
 }
 
-static void ephmfs_free_page(struct ephmfs_page *page)
+static void ephmfs_free_page(struct ephmfs_page *page, bool dec_nr_files)
 {
 	struct ephmfs_dev_info *dev_info = page->dev_info;
 
 	spin_lock(&dev_info->lock);
 	spin_lock(&page->lock);
 
+	if (dec_nr_files)
+		dev_info->nr_files--;
 	if (WARN_ON(dev_info->in_use_pages == 0))
 		goto unlock;
 	dev_info->in_use_pages--;
@@ -333,6 +335,65 @@ unlock:
 	spin_unlock(&dev_info->lock);
 }
 
+/* Called with inode_info->lock held */
+static void ephmfs_inode_release_page(struct ephmfs_inode_info *inode_info,
+				      struct ephmfs_page *page)
+{
+	struct ephmfs_inode_dev *inode_dev;
+	struct ephmfs_dev_info *dev_info = page->dev_info;
+	bool dec_nr_files = false;
+	bool found = false;
+
+	/* Find the device in the file's list of devices */
+	list_for_each_entry(inode_dev, &inode_info->dev_list, node) {
+		if (inode_dev->dev_info == dev_info) {
+			found = true;
+			if (WARN_ON(inode_dev->num_pages == 0))
+				break;
+			inode_dev->num_pages--;
+			if (inode_dev->num_pages == 0) {
+				list_del(&inode_dev->node);
+				dec_nr_files = true;
+				kfree(inode_dev);
+			}
+			break;
+		}
+	}
+
+	WARN_ONCE(!found,
+		  "ephmfs_inode_release_page: page %llu not found in inode %lu's device list",
+		  page->page_num, inode_info->inode->i_ino);
+	ephmfs_free_page(page, dec_nr_files);
+}
+
+/*
+ * Update the accounting for a page being added to a file.
+ * Must be called with the inode_info lock held.
+ */
+static void ephmfs_inode_add_page(struct ephmfs_inode_info *inode_info,
+				  struct ephmfs_page *page,
+				  struct ephmfs_inode_dev *new_inode_dev)
+{
+	struct ephmfs_inode_dev *inode_dev;
+	struct ephmfs_dev_info *dev_info = page->dev_info;
+
+	/* Find the device in the file's list of devices */
+	list_for_each_entry(inode_dev, &inode_info->dev_list, node) {
+		if (inode_dev->dev_info == dev_info) {
+			inode_dev->num_pages++;
+			kfree(new_inode_dev);
+			return;
+		}
+	}
+
+	new_inode_dev->dev_info = dev_info;
+	new_inode_dev->num_pages = 1;
+	spin_lock(&dev_info->lock);
+	dev_info->nr_files++;
+	spin_unlock(&dev_info->lock);
+	list_add(&new_inode_dev->node, &inode_info->dev_list);
+}
+
 /*
  * Allocate a page and insert it into the inode's maple tree at the given
  * offset, if a page does not already exist at that offset.
@@ -346,6 +407,7 @@ static struct ephmfs_page *ephmfs_alloc_and_insert_page(struct ephmfs_sb_info *s
 {
 	struct ephmfs_page *new_page;
 	struct ephmfs_page *page;
+	struct ephmfs_inode_dev *new_inode_dev;
 	int ret;
 
 	if (new)
@@ -360,16 +422,27 @@ static struct ephmfs_page *ephmfs_alloc_and_insert_page(struct ephmfs_sb_info *s
 	if (page)
 		return page;
 
+	/*
+	 * Pre-allocate the inode_dev so that accounting doesn't fail after the
+	 * new page is added to the maple tree.
+	 */
+	new_inode_dev = kmalloc(sizeof(*new_inode_dev), GFP_KERNEL);
+	if (!new_inode_dev)
+		return ERR_PTR(-ENOMEM);
+
 	new_page = ephmfs_alloc_page(sbi);
-	if (!new_page)
+	if (!new_page) {
+		kfree(new_inode_dev);
 		return ERR_PTR(-ENOSPC);
+	}
 
 	/* Make sure a racing thread hasn't beat us to the punch */
 	spin_lock(&inode_info->lock);
 	page = mtree_load(&inode_info->mt, page_offset);
 	if (page) {
 		spin_unlock(&inode_info->lock);
-		ephmfs_free_page(new_page);
+		kfree(new_inode_dev);
+		ephmfs_free_page(new_page, false);
 		return page;
 	}
 
@@ -379,9 +452,13 @@ static struct ephmfs_page *ephmfs_alloc_and_insert_page(struct ephmfs_sb_info *s
 	new_page->inode = inode_info->inode;
 	spin_unlock(&new_page->lock);
 	ret = mtree_insert(&inode_info->mt, page_offset, new_page, GFP_ATOMIC);
+	if (!ret)
+		ephmfs_inode_add_page(inode_info, new_page, new_inode_dev);
+	else
+		kfree(new_inode_dev);
 	spin_unlock(&inode_info->lock);
 	if (ret) {
-		ephmfs_free_page(new_page);
+		ephmfs_free_page(new_page, false);
 		return ERR_PTR(ret);
 	}
 
@@ -734,10 +811,9 @@ static long ephmfs_fallocate(struct file *file, int mode, loff_t offset, loff_t 
 
 			spin_lock(&info->lock);
 			page = mtree_erase(&info->mt, page_offset);
-			spin_unlock(&info->lock);
-
 			if (page)
-				ephmfs_free_page(page);
+				ephmfs_inode_release_page(info, page);
+			spin_unlock(&info->lock);
 		}
 
 		filemap_invalidate_unlock(inode->i_mapping);
@@ -792,7 +868,7 @@ static void ephmfs_truncate_pages(struct inode *inode, loff_t newsize)
 	spin_lock(&info->lock);
 	mt_for_each(&info->mt, page, index, ULONG_MAX) {
 		mtree_erase(&info->mt, page->page_offset);
-		ephmfs_free_page(page);
+		ephmfs_inode_release_page(info, page);
 	}
 	spin_unlock(&info->lock);
 }
@@ -865,6 +941,7 @@ static struct inode *ephmfs_get_inode(struct super_block *sb, const struct inode
 	info->owner = NULL;
 	info->base_addr = 0;
 	info->attempt_count = 0;
+	INIT_LIST_HEAD(&info->dev_list);
 	spin_lock_init(&info->lock);
 	mt_init(&info->mt);
 
@@ -998,7 +1075,7 @@ static void ephmfs_evict_inode(struct inode *inode)
 	 */
 	spin_lock(&info->lock);
 	mt_for_each(&info->mt, page, index, ULONG_MAX)
-		ephmfs_free_page(page);
+		ephmfs_inode_release_page(info, page);
 	spin_unlock(&info->lock);
 	mtree_destroy(&info->mt);
 
@@ -1008,6 +1085,8 @@ static void ephmfs_evict_inode(struct inode *inode)
 static void ephmfs_free_inode(struct inode *inode)
 {
 	struct ephmfs_inode_info *info = EMFS_INODE(inode);
+
+	WARN_ON(!list_empty(&info->dev_list));
 
 	if (info->owner)
 		put_task_struct(info->owner);
