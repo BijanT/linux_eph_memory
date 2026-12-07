@@ -16,6 +16,7 @@
 #include <linux/sched/mm.h>
 #include <linux/sched/signal.h>
 #include <linux/seq_file.h>
+#include <linux/sort.h>
 #include <linux/spinlock.h>
 #include <linux/statfs.h>
 #include <linux/string_choices.h>
@@ -32,6 +33,30 @@ static struct vm_operations_struct ephmfs_vm_ops;
 static struct kobj_attribute ephmfs_devs_attr;
 static struct kobj_attribute ephmfs_remove_attr;
 static struct kobj_attribute ephmfs_revoke_attr;
+
+struct ephmfs_dev_rank {
+	struct ephmfs_dev_info *dev_info;
+	bool uses_dev; /* Does the inode already use the device? */
+	u64 nr_files; /* The number of files using the device */
+	u64 list_pos; /* Position in sbi->dax_devs as tie breaker */
+};
+
+static int ephmfs_dev_rank_cmp(const void *a, const void *b)
+{
+	const struct ephmfs_dev_rank *rank_a = a;
+	const struct ephmfs_dev_rank *rank_b = b;
+
+	/* Prefer devices that the inode already uses */
+	if (rank_a->uses_dev != rank_b->uses_dev)
+		return rank_a->uses_dev ? -1 : 1;
+
+	/* Prefer devices with fewer files using them */
+	if (rank_a->nr_files != rank_b->nr_files)
+		return cmp_int(rank_a->nr_files, rank_b->nr_files);
+
+	/* Tie breaker: prefer devices earlier in the list */
+	return cmp_int(rank_a->list_pos, rank_b->list_pos);
+}
 
 static struct ephmfs_sb_info *EMFS_SB(struct super_block *sb)
 {
@@ -126,6 +151,7 @@ static void remove_dev_info(struct ephmfs_dev_info *dev_info)
 
 	down_write(&sbi->lock);
 	list_del(&dev_info->node);
+	sbi->num_devs--;
 	up_write(&sbi->lock);
 
 	ephmfs_release_dax_holder(dev_info);
@@ -248,62 +274,123 @@ static void ephmfs_revoke_page(struct ephmfs_page *page, bool dev_info_held)
 		spin_unlock(&dev_info->lock);
 }
 
-static struct ephmfs_page *ephmfs_alloc_page(struct ephmfs_sb_info *sbi)
+/*
+ * Try to allocate a page from dev_info. Returns NULL if the device is
+ * removed or has no usable free pages. Takes and releases dev_info->lock.
+ */
+static struct ephmfs_page*
+ephmfs_alloc_page_from_dev(struct ephmfs_dev_info *dev_info)
 {
-	struct ephmfs_page *page, *ret = NULL;
-	struct ephmfs_dev_info *dev_info;
+	u64 page_size = dev_info->sbi->page_size;
+	u64 page_shift = ilog2(page_size);
+	struct ephmfs_page *page;
 	void *kaddr;
-	u64 shift;
 
-	down_read(&sbi->lock);
-	shift = ilog2(sbi->page_size);
+	spin_lock(&dev_info->lock);
+	if (dev_info->free_pages == 0 || dev_info->removed)
+		goto unlock;
 
-	/* Find a device with free pages */
-	list_for_each_entry(dev_info, &sbi->dax_devs, node) {
-		spin_lock(&dev_info->lock);
+	page = list_first_entry(&dev_info->free_list, struct ephmfs_page, node);
+	while (!list_entry_is_head(page, &dev_info->free_list, node)) {
+		list_del(&page->node);
+		list_add_tail(&page->node, &dev_info->active_list);
+		dev_info->in_use_pages++;
+		page->on_free_list = false;
+		dev_info->free_pages--;
 
-		if (dev_info->free_pages == 0 || dev_info->removed) {
-			spin_unlock(&dev_info->lock);
-			continue;
+		/*
+		 * Attempt to clear the page. Release the dev_info lock
+		 * since clearing is expensive.
+		 */
+		spin_unlock(&dev_info->lock);
+		kaddr = dev_info->kaddr + (page->page_num << page_shift);
+		if (!ephmfs_clear_page(kaddr, page_size)) {
+			/* dev_info lock is already unlocked */
+			return page;
 		}
+
+		/* The page is bad, revoke it and try the next one */
+		spin_lock(&dev_info->lock);
+		ephmfs_revoke_page(page, true);
+		dev_info->in_use_pages--;
+		ephmfs_dev_info_try_remove_locked(dev_info, true);
 
 		page = list_first_entry(&dev_info->free_list,
 			struct ephmfs_page, node);
-		while (!list_entry_is_head(page, &dev_info->free_list, node)) {
-			list_del(&page->node);
-			list_add_tail(&page->node, &dev_info->active_list);
-			dev_info->in_use_pages++;
-			page->on_free_list = false;
-			dev_info->free_pages--;
-
-			/*
-			 * Attempt to clear the page. Release the dev_info lock
-			 * since clearing is expensive.
-			 */
-			spin_unlock(&dev_info->lock);
-			kaddr = dev_info->kaddr + (page->page_num << shift);
-			if (!ephmfs_clear_page(kaddr, sbi->page_size)) {
-				/* dev_info lock is already unlocked*/
-				ret = page;
-				goto out;
-			}
-
-			/* The page is bad, revoke it and try the next one */
-			spin_lock(&dev_info->lock);
-			ephmfs_revoke_page(page, true);
-			dev_info->in_use_pages--;
-			ephmfs_dev_info_try_remove_locked(dev_info, true);
-
-			page = list_first_entry(&dev_info->free_list,
-				struct ephmfs_page, node);
-		}
-
-		spin_unlock(&dev_info->lock);
 	}
+unlock:
+	spin_unlock(&dev_info->lock);
+	return NULL;
+}
 
-out:
+/*
+ * Returns an array of the devices in sbi->dax_devs, most preferred first, or
+ * NULL if the array could not be allocated.
+ * Must be called with sbi->lock held, and sbi->lock must be held as long as
+ * the returned array is used.
+ * The returned array has a size of sbi->num_devs and the caller is responsible
+ * for freeing it.
+ */
+static struct ephmfs_dev_rank*
+ephmfs_get_alloc_order(struct ephmfs_sb_info *sbi,
+		       struct ephmfs_inode_info *inode_info)
+{
+	struct ephmfs_dev_info *dev_info;
+	struct ephmfs_inode_dev *inode_dev;
+	struct ephmfs_dev_rank *dev_ranks;
+	u64 i = 0;
+
+	dev_ranks = kcalloc(sbi->num_devs, sizeof(*dev_ranks),
+			    GFP_KERNEL | __GFP_NOWARN);
+	if (!dev_ranks)
+		return NULL;
+
+	spin_lock(&inode_info->lock);
+	list_for_each_entry(dev_info, &sbi->dax_devs, node) {
+		spin_lock(&dev_info->lock);
+		dev_ranks[i].dev_info = dev_info;
+		dev_ranks[i].nr_files = dev_info->nr_files;
+		dev_ranks[i].list_pos = i;
+		spin_unlock(&dev_info->lock);
+
+		list_for_each_entry(inode_dev, &inode_info->dev_list, node) {
+			if (inode_dev->dev_info == dev_info) {
+				dev_ranks[i].uses_dev = true;
+				break;
+			}
+		}
+		i++;
+	}
+	spin_unlock(&inode_info->lock);
+
+	sort(dev_ranks, sbi->num_devs, sizeof(*dev_ranks),
+	     ephmfs_dev_rank_cmp, NULL);
+	return dev_ranks;
+}
+
+static struct ephmfs_page *ephmfs_alloc_page(struct ephmfs_sb_info *sbi,
+					     struct ephmfs_inode_info *inode_info)
+{
+	struct ephmfs_page *page = NULL;
+	struct ephmfs_dev_info *dev_info;
+	struct ephmfs_dev_rank *dev_ranks;
+
+	down_read(&sbi->lock);
+	dev_ranks = ephmfs_get_alloc_order(sbi, inode_info);
+	if (dev_ranks) {
+		for (u64 i = 0; i < sbi->num_devs && !page; i++)
+			page = ephmfs_alloc_page_from_dev(dev_ranks[i].dev_info);
+	} else {
+		/* Could not rank the devices; fall back to list order */
+		list_for_each_entry(dev_info, &sbi->dax_devs, node) {
+			page = ephmfs_alloc_page_from_dev(dev_info);
+			if (page)
+				break;
+		}
+	}
 	up_read(&sbi->lock);
-	return ret;
+	kfree(dev_ranks);
+	return page;
 }
 
 static void ephmfs_free_page(struct ephmfs_page *page, bool dec_nr_files)
@@ -430,7 +517,7 @@ static struct ephmfs_page *ephmfs_alloc_and_insert_page(struct ephmfs_sb_info *s
 	if (!new_inode_dev)
 		return ERR_PTR(-ENOMEM);
 
-	new_page = ephmfs_alloc_page(sbi);
+	new_page = ephmfs_alloc_page(sbi, inode_info);
 	if (!new_page) {
 		kfree(new_inode_dev);
 		return ERR_PTR(-ENOSPC);
@@ -1165,6 +1252,7 @@ static int ephmfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	 * than the page size.
 	 */
 	WARN_ON(sbi->page_size > EPHMFS_CHUNK_SIZE);
+	sbi->num_devs = 0;
 	INIT_LIST_HEAD(&sbi->dax_devs);
 	init_rwsem(&sbi->lock);
 
@@ -1619,6 +1707,7 @@ static ssize_t ephmfs_devs_store(struct kobject *kobj, struct kobj_attribute *at
 	}
 
 	list_add(&dev_info->node, &sbi->dax_devs);
+	sbi->num_devs++;
 
 	up_write(&sbi->lock);
 
