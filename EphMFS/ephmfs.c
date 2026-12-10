@@ -1,4 +1,5 @@
 #include <linux/kernel.h>
+#include <linux/bitmap.h>
 #include <linux/blkdev.h>
 #include <linux/dax.h>
 #include <linux/falloc.h>
@@ -162,6 +163,7 @@ static void remove_dev_info(struct ephmfs_dev_info *dev_info)
 	ephmfs_notify_barrier();
 	kfree(dev_info->dev_name);
 	vfree(dev_info->pages);
+	bitmap_free(dev_info->unmapped_chunks);
 	kfree(dev_info);
 }
 
@@ -1430,6 +1432,14 @@ static int ephmfs_populate_dev_info(struct ephmfs_dev_info *dev_info,
 		pr_err("EphMFS: Failed to allocate ephmfs_page structures for dax device\n");
 		return -ENOMEM;
 	}
+	/* Freed by the caller's error path if a later step fails */
+	dev_info->unmapped_chunks = bitmap_zalloc(
+		DIV_ROUND_UP(num_pages, EPHMFS_CHUNK_SIZE / sbi->page_size),
+		GFP_KERNEL);
+	if (!dev_info->unmapped_chunks) {
+		pr_err("EphMFS: Failed to allocate unmapped chunk bitmap for dax device\n");
+		return -ENOMEM;
+	}
 	/* Initially place all pages on the free list */
 	for (i = 0; i < num_pages; i++) {
 		struct ephmfs_page *page = &dev_info->pages[i];
@@ -1542,8 +1552,14 @@ static void ephmfs_revoke_range(struct ephmfs_dev_info *dev_info,
 		struct ephmfs_page *page = &dev_info->pages[i];
 		u64 page_offset;
 
-		if (!(i & (chunk_pages - 1)))
+		if (!(i & (chunk_pages - 1))) {
+			/* An earlier call already revoked and unmapped it */
+			if (test_bit_acquire(i / chunk_pages, dev_info->unmapped_chunks)) {
+				i += chunk_pages - 1;
+				continue;
+			}
 			cond_resched();
+		}
 
 		ephmfs_revoke_page(page, false);
 
@@ -1601,6 +1617,15 @@ fallback:
 		cond_resched();
 	}
 	mtree_destroy(&inodes);
+
+	/*
+	 * Every page of these chunks is now revoked and unmapped from every
+	 * file. Revoked pages are never mapped again, so later calls can skip
+	 * them.
+	 */
+	smp_mb__before_atomic();
+	for (u64 c = start / chunk_pages; c < DIV_ROUND_UP(end, chunk_pages); c++)
+		set_bit(c, dev_info->unmapped_chunks);
 }
 
 static int ephmfs_notify_failure(struct dax_device *dax_dev, u64 off, u64 len, int mf_flags)
@@ -1761,6 +1786,8 @@ static int ephmfs_attach_dax_device(char *path, struct ephmfs_sb_info *sbi,
 put_dax_dev:
 	vfree(dev_info->pages);
 	dev_info->pages = NULL;
+	bitmap_free(dev_info->unmapped_chunks);
+	dev_info->unmapped_chunks = NULL;
 	fs_put_dax(dax_dev, dev_info);
 	return err;
 }

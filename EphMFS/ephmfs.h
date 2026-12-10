@@ -25,6 +25,11 @@ struct ephmfs_dev_info {
 	void *kaddr; /* Kernel virtual address for the mapped device */
 	unsigned long pfn; /* The pfn of the first page of the device */
 	struct ephmfs_page *pages; /* EphMFS pages for this device */
+	/*
+	 * One bit per EPHMFS_CHUNK_SIZE chunk, set once every page in it is
+	 * revoked and unmapped from every file.
+	 */
+	unsigned long *unmapped_chunks;
 	bool removed; /* Whether the device is scheduled for removal */
 	/* Whether the DAX holder has been released. Protected by lock. */
 	bool holder_released;
