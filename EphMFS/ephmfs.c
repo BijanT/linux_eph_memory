@@ -1448,50 +1448,157 @@ static int ephmfs_populate_dev_info(struct ephmfs_dev_info *dev_info,
 	return 0;
 }
 
-static int ephmfs_unmap_revoked(struct inode *inode, loff_t index, loff_t count, int mf_flags)
+static bool ephmfs_page_revoked_on(struct ephmfs_page *page,
+				   struct ephmfs_dev_info *dev_info)
 {
-	struct page *page = NULL;
-	bool pre_remove = mf_flags & MF_MEM_PRE_REMOVE;
-	dax_entry_t cookie;
-	int ret = 0;
+	return READ_ONCE(page->revoked) && page->dev_info == dev_info;
+}
 
-	cookie = dax_lock_mapping_entry(inode->i_mapping, index, &page);
-	if (!cookie) {
-		pr_err("EphMFS: Failed to lock mapping for memory failure\n");
-		return -EBUSY;
-	}
-	if (!page)
-		goto unlock;
+static void ephmfs_unmap_revoked_inode(struct inode *inode,
+				       struct ephmfs_dev_info *dev_info)
+{
+	/* Entries to walk in info->mt between calls to cond_resched() */
+	const unsigned long EPHMFS_WALK_RESCHED = 1024;
+	struct ephmfs_inode_info *info = EMFS_INODE(inode);
+	struct address_space *mapping = inode->i_mapping;
+	u64 page_shift = ilog2(dev_info->sbi->page_size);
+	unsigned long first = ULONG_MAX, last = 0, index;
+	unsigned long run_start = ULONG_MAX, run_end = 0;
+	unsigned long nr_walked = 0;
+	struct ephmfs_page *page;
 
-	if (!pre_remove)
-		SetPageHWPoison(page);
-
-	unmap_mapping_range(inode->i_mapping, index << PAGE_SHIFT, count << PAGE_SHIFT, 0);
-
-unlock:
-	dax_unlock_mapping_entry(inode->i_mapping, index, cookie);
+	filemap_invalidate_lock(mapping);
 
 	/*
-	 * Take the invalidate lock to clear the mappings to guard against race
-	 * with a page fault.
+	 * No info->lock for the walks: writers to info->mt hold the invalidate
+	 * lock, or are evicting the inode, which our reference prevents.
 	 */
-	filemap_invalidate_lock(inode->i_mapping);
-	dax_delete_mapping_range(inode->i_mapping, index << PAGE_SHIFT,
-				 ((index + count) << PAGE_SHIFT) - 1);
-	filemap_invalidate_unlock(inode->i_mapping);
 
-	return ret;
+	/* Find the overall range of the revoked pages */
+	index = 0;
+	mt_for_each(&info->mt, page, index, ULONG_MAX) {
+		if (!(++nr_walked % EPHMFS_WALK_RESCHED))
+			cond_resched();
+		if (!ephmfs_page_revoked_on(page, dev_info))
+			continue;
+		first = min(first, page->page_offset);
+		last = page->page_offset; /* walk is in ascending order */
+	}
+	if (first == ULONG_MAX)
+		goto unlock;
+
+	/*
+	 * One unmap, so there will only be one TLB flush per VMA.
+	 * If there are healthy pages in between, their mappings will be fixed
+	 * up on their next fault.
+	 */
+	unmap_mapping_range(mapping, first << page_shift,
+			    (loff_t)(last - first + 1) << page_shift, 0);
+
+	/*
+	 * Calls to dax_delete_mapping_range cannot include healthy pages, so
+	 * we have to find each contiguous run of revoked pages.
+	 */
+	index = first;
+	mt_for_each(&info->mt, page, index, last) {
+		if (ephmfs_page_revoked_on(page, dev_info) &&
+		    page->page_offset == run_end &&
+		    run_start != ULONG_MAX) {
+			/* Extend the current run */
+			run_end++;
+			continue;
+		}
+		if (run_start != ULONG_MAX) {
+			/* Delete the last run */
+			dax_delete_mapping_range(mapping,
+						 run_start << page_shift,
+						 (run_end << page_shift) - 1);
+			cond_resched();
+		}
+		/* Start the new run */
+		run_start = ephmfs_page_revoked_on(page, dev_info) ?
+			page->page_offset : ULONG_MAX;
+		run_end = page->page_offset + 1;
+	}
+	/* Cleanup the last run */
+	if (run_start != ULONG_MAX)
+		dax_delete_mapping_range(mapping, run_start << page_shift,
+					 (run_end << page_shift) - 1);
+
+unlock:
+	filemap_invalidate_unlock(mapping);
+}
+
+/*
+ * Revoke pages [start, end) of dev_info and unmap every revoked page of
+ * dev_info from the files using them.
+ */
+static void ephmfs_revoke_range(struct ephmfs_dev_info *dev_info,
+				u64 start, u64 end)
+{
+	u64 chunk_pages = EPHMFS_CHUNK_SIZE / dev_info->sbi->page_size;
+	struct maple_tree inodes; /* Unique inodes that use this device */
+	struct inode *inode;
+	unsigned long key;
+
+	/*
+	 * ephmfs_revoke_page() revokes whole chunks, so visit every page of
+	 * them, so every file using a revoked page gets unmapped.
+	 */
+	start = round_down(start, chunk_pages);
+	end = min(round_up(end, chunk_pages), dev_info->num_pages);
+
+	mt_init(&inodes);
+
+	/* Mark each individual ephmfs_page as revoked and collect unique inodes */
+	for (u64 i = start; i < end; i++) {
+		struct ephmfs_page *page = &dev_info->pages[i];
+
+		if (!(i & (chunk_pages - 1)))
+			cond_resched();
+
+		ephmfs_revoke_page(page, false);
+
+		spin_lock(&page->lock);
+		inode = page->inode;
+		/* Only this loop modifies the tree, so the lookup is exact */
+		if (inode && mtree_load(&inodes, (unsigned long)inode))
+			inode = NULL; /* Already added to the tree */
+		else if (inode)
+			inode = igrab(inode);
+		spin_unlock(&page->lock);
+
+		if (!inode)
+			continue;
+
+		if (mtree_insert(&inodes, (unsigned long)inode, inode,
+				 GFP_KERNEL | __GFP_NOWARN)) {
+			/*
+			 * Can't insert into the tree, so unmap this inode now.
+			 * Its pages revoked later in this loop try to insert
+			 * it again, or come back here.
+			 */
+			ephmfs_unmap_revoked_inode(inode, dev_info);
+			iput(inode);
+		}
+	}
+
+	key = 0;
+	mt_for_each(&inodes, inode, key, ULONG_MAX) {
+		ephmfs_unmap_revoked_inode(inode, dev_info);
+		iput(inode);
+		cond_resched();
+	}
+	mtree_destroy(&inodes);
 }
 
 static int ephmfs_notify_failure(struct dax_device *dax_dev, u64 off, u64 len, int mf_flags)
 {
 	struct ephmfs_dev_info *dev_info;
 	u64 page_shift;
+	u64 dev_bytes;
 	u64 start;
 	u64 end;
-	u64 count;
-	int rc = 0;
-	int ret = 0;
 
 	/*
 	 * Hold ephmfs_notify_sem until we are done with dev_info, and only
@@ -1505,39 +1612,37 @@ static int ephmfs_notify_failure(struct dax_device *dax_dev, u64 off, u64 len, i
 	}
 
 	page_shift = ilog2(dev_info->sbi->page_size);
+	dev_bytes = dev_info->num_pages << page_shift;
+	if (off >= dev_bytes)
+		goto out;
+	/*
+	 * kill_dax() passes len = U64_MAX, so clamp len to the device size.
+	 * Otherwise, off + len could overflow.
+	 */
+	len = min(len, dev_bytes - off);
+	/* Round outwards: a page that is only partly in the range is affected */
 	start = off >> page_shift;
-	end = (off + len) >> page_shift;
-	count = 1UL << (page_shift - PAGE_SHIFT);
+	end = round_up(off + len, dev_info->sbi->page_size) >> page_shift;
 
-	end = min(end, dev_info->num_pages);
+	/*
+	 * A real memory failure: poison the reported pfns. When the holder
+	 * handles the failure, memory_failure() leaves poisoning to it.
+	 * Revocation (MF_MEM_PRE_REMOVE) leaves the memory intact, so nothing
+	 * is poisoned.
+	 */
+	if (!(mf_flags & MF_MEM_PRE_REMOVE)) {
+		u64 last = DIV_ROUND_UP(off + len, PAGE_SIZE);
 
-	for (u64 i = start; i < end; i++) {
-		struct ephmfs_page *page = &dev_info->pages[i];
-		loff_t index;
-		struct inode *inode;
-
-		spin_lock(&page->lock);
-		inode = page->inode ? igrab(page->inode) : NULL;
-		index = page->page_offset << (page_shift - PAGE_SHIFT);
-		spin_unlock(&page->lock);
-
-		ephmfs_revoke_page(page, false);
-
-		if (!inode)
-			continue;
-
-		rc = ephmfs_unmap_revoked(inode, index, count, mf_flags);
-		iput(inode);
-		if (rc) {
-			ret = rc;
-			pr_err("EphMFS: Failed to unmap page %llu on device %s (err=%d) on revoke\n",
-				i, dev_info->dev_name, rc);
-		}
+		for (u64 p = PHYS_PFN(off); p < last; p++)
+			SetPageHWPoison(pfn_to_page(dev_info->pfn + p));
 	}
 
+	ephmfs_revoke_range(dev_info, start, end);
+
+out:
 	ephmfs_dev_info_try_remove(dev_info, true);
 	up_read(&ephmfs_notify_sem);
-	return ret;
+	return 0;
 }
 
 static const struct dax_holder_operations ephmfs_dax_holder_ops = {
