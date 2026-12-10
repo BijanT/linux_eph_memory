@@ -1455,37 +1455,17 @@ static bool ephmfs_page_revoked_on(struct ephmfs_page *page,
 }
 
 static void ephmfs_unmap_revoked_inode(struct inode *inode,
-				       struct ephmfs_dev_info *dev_info)
+				       struct ephmfs_dev_info *dev_info,
+				       u64 first, u64 last)
 {
-	/* Entries to walk in info->mt between calls to cond_resched() */
-	const unsigned long EPHMFS_WALK_RESCHED = 1024;
 	struct ephmfs_inode_info *info = EMFS_INODE(inode);
 	struct address_space *mapping = inode->i_mapping;
 	u64 page_shift = ilog2(dev_info->sbi->page_size);
-	unsigned long first = ULONG_MAX, last = 0, index;
+	unsigned long index;
 	unsigned long run_start = ULONG_MAX, run_end = 0;
-	unsigned long nr_walked = 0;
 	struct ephmfs_page *page;
 
 	filemap_invalidate_lock(mapping);
-
-	/*
-	 * No info->lock for the walks: writers to info->mt hold the invalidate
-	 * lock, or are evicting the inode, which our reference prevents.
-	 */
-
-	/* Find the overall range of the revoked pages */
-	index = 0;
-	mt_for_each(&info->mt, page, index, ULONG_MAX) {
-		if (!(++nr_walked % EPHMFS_WALK_RESCHED))
-			cond_resched();
-		if (!ephmfs_page_revoked_on(page, dev_info))
-			continue;
-		first = min(first, page->page_offset);
-		last = page->page_offset; /* walk is in ascending order */
-	}
-	if (first == ULONG_MAX)
-		goto unlock;
 
 	/*
 	 * One unmap, so there will only be one TLB flush per VMA.
@@ -1498,6 +1478,8 @@ static void ephmfs_unmap_revoked_inode(struct inode *inode,
 	/*
 	 * Calls to dax_delete_mapping_range cannot include healthy pages, so
 	 * we have to find each contiguous run of revoked pages.
+	 * No info->lock for the walk: writers to info->mt hold the invalidate
+	 * lock, or are evicting the inode, which our reference prevents.
 	 */
 	index = first;
 	mt_for_each(&info->mt, page, index, last) {
@@ -1525,7 +1507,6 @@ static void ephmfs_unmap_revoked_inode(struct inode *inode,
 		dax_delete_mapping_range(mapping, run_start << page_shift,
 					 (run_end << page_shift) - 1);
 
-unlock:
 	filemap_invalidate_unlock(mapping);
 }
 
@@ -1536,8 +1517,14 @@ unlock:
 static void ephmfs_revoke_range(struct ephmfs_dev_info *dev_info,
 				u64 start, u64 end)
 {
+	struct ephmfs_revoke_inode {
+		struct inode *inode;
+		u64 first_page;
+		u64 last_page;
+	};
 	u64 chunk_pages = EPHMFS_CHUNK_SIZE / dev_info->sbi->page_size;
 	struct maple_tree inodes; /* Unique inodes that use this device */
+	struct ephmfs_revoke_inode *revoke_inode;
 	struct inode *inode;
 	unsigned long key;
 
@@ -1553,6 +1540,7 @@ static void ephmfs_revoke_range(struct ephmfs_dev_info *dev_info,
 	/* Mark each individual ephmfs_page as revoked and collect unique inodes */
 	for (u64 i = start; i < end; i++) {
 		struct ephmfs_page *page = &dev_info->pages[i];
+		u64 page_offset;
 
 		if (!(i & (chunk_pages - 1)))
 			cond_resched();
@@ -1561,32 +1549,55 @@ static void ephmfs_revoke_range(struct ephmfs_dev_info *dev_info,
 
 		spin_lock(&page->lock);
 		inode = page->inode;
-		/* Only this loop modifies the tree, so the lookup is exact */
-		if (inode && mtree_load(&inodes, (unsigned long)inode))
+		page_offset = page->page_offset;
+		/* Only this loop modifies the tree, so the mtree lookup is
+		 * exact */
+		revoke_inode = inode ?
+			mtree_load(&inodes, (unsigned long)inode) : NULL;
+		if (inode && revoke_inode) {
 			inode = NULL; /* Already added to the tree */
-		else if (inode)
+			revoke_inode->first_page = min(revoke_inode->first_page,
+				page_offset);
+			revoke_inode->last_page = max(revoke_inode->last_page,
+				page_offset);
+		} else if (inode)
 			inode = igrab(inode);
 		spin_unlock(&page->lock);
 
 		if (!inode)
 			continue;
 
-		if (mtree_insert(&inodes, (unsigned long)inode, inode,
-				 GFP_KERNEL | __GFP_NOWARN)) {
-			/*
-			 * Can't insert into the tree, so unmap this inode now.
-			 * Its pages revoked later in this loop try to insert
-			 * it again, or come back here.
-			 */
-			ephmfs_unmap_revoked_inode(inode, dev_info);
-			iput(inode);
-		}
+		revoke_inode = kmalloc(sizeof(*revoke_inode),
+			GFP_KERNEL | __GFP_NOWARN);
+		if (!revoke_inode)
+			goto fallback;
+
+		revoke_inode->inode = inode;
+		revoke_inode->first_page = page_offset;
+		revoke_inode->last_page = page_offset;
+		if (mtree_insert(&inodes, (unsigned long)inode, revoke_inode,
+				 GFP_KERNEL | __GFP_NOWARN))
+			goto fallback;
+
+		continue;
+fallback:
+		/*
+		 * Can't insert into the tree, so unmap just this page now.
+		 * Its pages revoked later in this loop try to insert it again,
+		 * or come back here.
+		 */
+		kfree(revoke_inode);
+		ephmfs_unmap_revoked_inode(inode, dev_info, page_offset,
+			page_offset);
+		iput(inode);
 	}
 
 	key = 0;
-	mt_for_each(&inodes, inode, key, ULONG_MAX) {
-		ephmfs_unmap_revoked_inode(inode, dev_info);
-		iput(inode);
+	mt_for_each(&inodes, revoke_inode, key, ULONG_MAX) {
+		ephmfs_unmap_revoked_inode(revoke_inode->inode, dev_info,
+			revoke_inode->first_page, revoke_inode->last_page);
+		iput(revoke_inode->inode);
+		kfree(revoke_inode);
 		cond_resched();
 	}
 	mtree_destroy(&inodes);
