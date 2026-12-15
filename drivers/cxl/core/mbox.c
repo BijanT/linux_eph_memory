@@ -1331,6 +1331,12 @@ static int extent_seq_compare(void *priv,
 /*
  * Move every pending extent whose tag matches @tag onto @group, preserving
  * the order they appear in @pending.
+ *
+ * Untagged, non-sharable extents are the exception: only the first one is
+ * moved, so each becomes its own tag group.  Without a tag there is no
+ * allocation identity tying them together, and since a forced release
+ * removes a whole tag group, grouping them would make a release of one
+ * extent remove every untagged extent added in the same More-chain.
  */
 static void extract_tag_group(struct list_head *pending,
 			      const uuid_t *tag,
@@ -1342,8 +1348,12 @@ static void extract_tag_group(struct list_head *pending,
 		uuid_t t;
 
 		import_uuid(&t, pos->extent->uuid);
-		if (uuid_equal(&t, tag))
-			list_move_tail(&pos->list, group);
+		if (!uuid_equal(&t, tag))
+			continue;
+
+		list_move_tail(&pos->list, group);
+		if (uuid_is_null(tag) && !le16_to_cpu(pos->extent->shared_extn_seq))
+			break;
 	}
 }
 
