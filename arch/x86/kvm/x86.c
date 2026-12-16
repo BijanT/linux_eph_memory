@@ -4861,6 +4861,7 @@ int kvm_vm_ioctl_check_extension(struct kvm *kvm, long ext)
 	case KVM_CAP_VM_MOVE_ENC_CONTEXT_FROM:
 	case KVM_CAP_SREGS2:
 	case KVM_CAP_EXIT_ON_EMULATION_FAILURE:
+	case KVM_CAP_X86_MMIO_EMUL_FAULT_EXIT:
 	case KVM_CAP_VCPU_ATTRIBUTES:
 	case KVM_CAP_SYS_ATTRIBUTES:
 	case KVM_CAP_VAPIC:
@@ -6907,6 +6908,13 @@ disable_exits_unlock:
 		if (cap->args[0] & ~1)
 			break;
 		kvm->arch.exit_on_emulation_error = cap->args[0];
+		r = 0;
+		break;
+	case KVM_CAP_X86_MMIO_EMUL_FAULT_EXIT:
+		r = -EINVAL;
+		if (cap->args[0] & ~1)
+			break;
+		kvm->arch.mmio_emul_fault_exit = cap->args[0];
 		r = 0;
 		break;
 	case KVM_CAP_PMU_CAPABILITY:
@@ -9178,7 +9186,34 @@ void kvm_prepare_unexpected_reason_exit(struct kvm_vcpu *vcpu, u64 exit_reason)
 }
 EXPORT_SYMBOL_FOR_KVM_INTERNAL(kvm_prepare_unexpected_reason_exit);
 
-static int handle_emulation_failure(struct kvm_vcpu *vcpu, int emulation_type)
+/*
+ * Returns true if emulation was triggered by an access to a GPA that has no
+ * memslot, and userspace wants to handle KVM's failure to emulate it.
+ */
+static bool is_mmio_emul_fault_exit(struct kvm_vcpu *vcpu, gpa_t cr2_or_gpa,
+				    int emulation_type)
+{
+	if (!vcpu->kvm->arch.mmio_emul_fault_exit ||
+	    !(emulation_type & EMULTYPE_PF))
+		return false;
+
+	/*
+	 * The fault address is an L1 GPA only if KVM isn't shadowing the guest's
+	 * page tables and L2 isn't active.
+	 */
+	if (is_guest_mode(vcpu) || !vcpu->arch.mmu->root_role.direct)
+		return false;
+
+	/*
+	 * Look up the memslot instead of using the vCPU's MMIO cache, as the
+	 * cache is invalidated by changes to unrelated memslots.  Emulation is
+	 * also triggered by writes to read-only memslots, ignore those.
+	 */
+	return !kvm_vcpu_gfn_to_memslot(vcpu, gpa_to_gfn(cr2_or_gpa));
+}
+
+static int handle_emulation_failure(struct kvm_vcpu *vcpu, gpa_t cr2_or_gpa,
+				    int emulation_type)
 {
 	struct kvm *kvm = vcpu->kvm;
 
@@ -9188,6 +9223,13 @@ static int handle_emulation_failure(struct kvm_vcpu *vcpu, int emulation_type)
 	if (emulation_type & EMULTYPE_VMWARE_GP) {
 		kvm_queue_exception_e(vcpu, GP_VECTOR, 0);
 		return 1;
+	}
+
+	if (is_mmio_emul_fault_exit(vcpu, cr2_or_gpa, emulation_type)) {
+		kvm_prepare_memory_fault_exit(vcpu, cr2_or_gpa, 1, false, false,
+					      false);
+		vcpu->run->memory_fault.flags |= KVM_MEMORY_EXIT_FLAG_EMUL_FAILURE;
+		return -EFAULT;
 	}
 
 	if (kvm->arch.exit_on_emulation_error ||
@@ -9477,7 +9519,7 @@ int x86_emulate_instruction(struct kvm_vcpu *vcpu, gpa_t cr2_or_gpa,
 		}
 
 		WARN_ON_ONCE(r != X86EMUL_UNHANDLEABLE);
-		return handle_emulation_failure(vcpu, emulation_type);
+		return handle_emulation_failure(vcpu, cr2_or_gpa, emulation_type);
 	}
 
 	kvm_request_l1tf_flush_l1d();
@@ -9516,7 +9558,7 @@ int x86_emulate_instruction(struct kvm_vcpu *vcpu, gpa_t cr2_or_gpa,
 				inject_emulated_exception(vcpu);
 				return 1;
 			}
-			return handle_emulation_failure(vcpu, emulation_type);
+			return handle_emulation_failure(vcpu, cr2_or_gpa, emulation_type);
 		}
 	}
 
@@ -9603,7 +9645,7 @@ restart:
 						       emulation_type))
 			return 1;
 
-		return handle_emulation_failure(vcpu, emulation_type);
+		return handle_emulation_failure(vcpu, cr2_or_gpa, emulation_type);
 	}
 
 	if (ctxt->have_exception) {

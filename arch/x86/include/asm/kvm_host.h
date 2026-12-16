@@ -1548,6 +1548,13 @@ struct kvm_arch {
 	 */
 	bool exit_on_emulation_error;
 
+	/*
+	 * If mmio_emul_fault_exit is set, and KVM fails to emulate an
+	 * instruction that accessed a GPA without a memslot, exit to userspace
+	 * with KVM_EXIT_MEMORY_FAULT instead of injecting a #UD.
+	 */
+	bool mmio_emul_fault_exit;
+
 	/* Deflect RDMSR and WRMSR to user space when they trigger a #GP */
 	u32 user_space_msr_mask;
 	struct kvm_x86_msr_filter __rcu *msr_filter;
