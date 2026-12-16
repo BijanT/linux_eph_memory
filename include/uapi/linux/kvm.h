@@ -458,6 +458,7 @@ struct kvm_run {
 		/* KVM_EXIT_MEMORY_FAULT */
 		struct {
 #define KVM_MEMORY_EXIT_FLAG_PRIVATE	(1ULL << 3)
+#define KVM_MEMORY_EXIT_FLAG_EMUL_FAILURE	(1ULL << 63)
 			__u64 flags;
 			__u64 gpa;
 			__u64 size;
@@ -996,6 +997,8 @@ struct kvm_enable_cap {
 #define KVM_CAP_S390_USER_OPEREXEC 246
 #define KVM_CAP_S390_KEYOP 247
 #define KVM_CAP_S390_VSIE_ESAMODE 248
+/* Out-of-tree: numbered well above upstream capabilities to avoid clashes. */
+#define KVM_CAP_X86_MMIO_EMUL_FAULT_EXIT 10000
 
 struct kvm_irq_routing_irqchip {
 	__u32 irqchip;

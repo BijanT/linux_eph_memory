@@ -7260,6 +7260,9 @@ describes properties of the faulting access that are likely pertinent:
  - KVM_MEMORY_EXIT_FLAG_PRIVATE - When set, indicates the memory fault occurred
    on a private memory access.  When clear, indicates the fault occurred on a
    shared access.
+ - KVM_MEMORY_EXIT_FLAG_EMUL_FAILURE - When set, indicates KVM could not emulate
+   an instruction that accessed a guest physical address without a memslot.  See
+   KVM_CAP_X86_MMIO_EMUL_FAULT_EXIT.
 
 Note!  KVM_EXIT_MEMORY_FAULT is unique among all KVM exit reasons in that it
 accompanies a return code of '-1', not '0'!  errno will always be set to EFAULT
@@ -8903,6 +8906,26 @@ helpful if user space wants to emulate instructions which are not
 
 This capability can be enabled dynamically even if VCPUs were already
 created and are running.
+
+7.47 KVM_CAP_X86_MMIO_EMUL_FAULT_EXIT
+-------------------------------------
+
+:Architectures: x86
+:Parameters: args[0] whether the feature should be enabled or not
+
+When this capability is enabled, if KVM fails to emulate an instruction that
+accessed a guest physical address without a memslot, KVM_RUN returns -EFAULT
+with exit reason KVM_EXIT_MEMORY_FAULT and KVM_MEMORY_EXIT_FLAG_EMUL_FAILURE set,
+instead of injecting a #UD.  This takes priority over
+KVM_CAP_EXIT_ON_EMULATION_FAILURE.  'gpa' is the faulting address and 'size' is
+always 1, as KVM does not know the size of the access.
+
+The instruction has not been executed, and RIP points to it.  Userspace should
+inject an exception, or re-enter the guest to retry if it has since created a
+memslot for the address.
+
+KVM does not exit if the access was made by a nested guest, or if KVM is using
+shadow paging.
 
 8. Other capabilities.
 ======================
